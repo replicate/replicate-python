@@ -1,4 +1,7 @@
+import base64
+import hmac
 import time
+from hashlib import sha256
 
 import httpx
 import pytest
@@ -164,3 +167,74 @@ def test_validate_webhook_timestamp(
             secret=webhook_signing_secret,
             tolerance=3600,
         )
+
+
+def _signed_headers(secret, body, timestamp=None, signature_prefix=""):
+    webhook_id = "msg_p5jXN8AQM9LWM0D4loKWxJek"
+    timestamp = timestamp or str(int(time.time()))
+    key = base64.b64decode(secret.key.split("_")[1])
+    digest = hmac.new(key, f"{webhook_id}.{timestamp}.{body}".encode(), sha256).digest()
+    signature = f"{signature_prefix}v1,{base64.b64encode(digest).decode()}"
+    return {
+        "Webhook-ID": webhook_id,
+        "Webhook-Timestamp": timestamp,
+        "Webhook-Signature": signature,
+    }
+
+
+@pytest.mark.parametrize(
+    "signature_prefix",
+    ["", "v2,abc ", "garbage ", "v1,abc "],
+    ids=["single", "unknown-version", "malformed", "bad-base64"],
+)
+def test_validate_webhook_ignores_unusable_signatures(
+    webhook_signing_secret, signature_prefix
+):
+    body = '{"test": 2432232314}'
+    headers = _signed_headers(
+        webhook_signing_secret, body, signature_prefix=signature_prefix
+    )
+
+    replicate.webhooks.validate(
+        headers=headers, body=body, secret=webhook_signing_secret
+    )
+
+
+@pytest.mark.parametrize("signature", ["v1,abc", "garbage", "v2,abc", ","])
+def test_validate_webhook_unusable_signature_is_invalid(
+    webhook_signing_secret, signature
+):
+    body = '{"test": 2432232314}'
+    headers = _signed_headers(webhook_signing_secret, body)
+    headers["Webhook-Signature"] = signature
+
+    with pytest.raises(InvalidSignatureError, match="Webhook signature is invalid"):
+        replicate.webhooks.validate(
+            headers=headers, body=body, secret=webhook_signing_secret
+        )
+
+
+def test_validate_webhook_non_numeric_timestamp(webhook_signing_secret):
+    body = '{"test": 2432232314}'
+    headers = _signed_headers(webhook_signing_secret, body, timestamp="not-a-time")
+
+    with pytest.raises(InvalidTimestampError, match="Invalid webhook timestamp"):
+        replicate.webhooks.validate(
+            headers=headers,
+            body=body,
+            secret=webhook_signing_secret,
+            tolerance=300,
+        )
+
+
+def test_validate_webhook_invalid_secret_does_not_leak_key():
+    secret = WebhookSigningSecret(key="not-a-whsec-key-value")
+    headers = {
+        "Webhook-ID": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+        "Webhook-Timestamp": "1614265330",
+        "Webhook-Signature": "v1,abc=",
+    }
+
+    with pytest.raises(InvalidSecretKeyError) as excinfo:
+        replicate.webhooks.validate(headers=headers, body='{"test": 1}', secret=secret)
+    assert secret.key not in str(excinfo.value)
