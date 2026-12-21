@@ -1,4 +1,5 @@
 import base64
+import binascii
 import hmac
 from hashlib import sha256
 from typing import (
@@ -169,7 +170,10 @@ class Webhooks(Namespace):
             import time  # pylint: disable=import-outside-toplevel
 
             current_time = int(time.time())
-            webhook_time = int(timestamp)
+            try:
+                webhook_time = int(timestamp)
+            except ValueError as err:
+                raise InvalidTimestampError("Invalid webhook timestamp") from err
             time_difference = abs(current_time - webhook_time)
             if time_difference > tolerance:
                 raise InvalidTimestampError(
@@ -180,20 +184,27 @@ class Webhooks(Namespace):
 
         key_parts = secret.key.split("_")
         if len(key_parts) != 2:
-            raise InvalidSecretKeyError(f"Invalid secret key format: {secret.key}")
+            raise InvalidSecretKeyError("Invalid secret key format")
 
         secret_bytes = base64.b64decode(key_parts[1])
 
         h = hmac.new(secret_bytes, signed_content.encode(), sha256)
         computed_signature = h.digest()
 
+        # The header can hold several space-separated signatures, for example while a
+        # secret is being rotated or when a newer version is added. Entries that are
+        # not a base64 "v1" signature cannot match, so skip them instead of letting
+        # them hide a valid signature that comes later.
         valid = False
         for sig in signature.split():
-            sig_parts = sig.split(",")
-            if len(sig_parts) < 2:
-                raise InvalidSignatureError(f"Invalid signature format: {sig}")
+            version, _, encoded = sig.partition(",")
+            if version != "v1":
+                continue
 
-            sig_bytes = base64.b64decode(sig_parts[1])
+            try:
+                sig_bytes = base64.b64decode(encoded)
+            except binascii.Error:
+                continue
 
             if hmac.compare_digest(sig_bytes, computed_signature):
                 valid = True
