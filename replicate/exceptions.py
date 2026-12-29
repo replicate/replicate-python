@@ -65,6 +65,9 @@ class ReplicateError(ReplicateException):
         except ValueError:
             data = {}
 
+        if not isinstance(data, dict):
+            data = {}
+
         return cls(
             type=data.get("type"),
             title=data.get("title"),
